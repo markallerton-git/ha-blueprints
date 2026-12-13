@@ -4,7 +4,9 @@ blueprint:
     Runs once a day. If a bin collection from your Waste Collection Schedule
     calendar falls tomorrow, it starts a coloured Live Activity (iOS) or live
     notification (Android) per bin on the chosen phones. Optionally adds a
-    chore per bin and adds a "collections left" note.
+    chore per bin and adds a "collections left" note. Clears the activities at
+    a set time, or use the "Bin day finish and restore" blueprint to clear them
+    when the chore is ticked.
 
     Requires the Waste Collection Schedule integration with a calendar entity,
     and the Home Assistant Companion app on each phone.
@@ -64,6 +66,19 @@ blueprint:
           icon: mdi:leaf
       selector:
         object:
+    auto_clear:
+      name: Clear activities at a set time
+      description: >
+        Clears all bin activities at the clear time. Turn off if you use the
+        finish and restore blueprint with a chore calendar.
+      default: true
+      selector:
+        boolean:
+    clear_time:
+      name: Clear time
+      default: "12:00:00"
+      selector:
+        time:
     message_suffix:
       name: Message text
       description: Added after the optional collections-left note
@@ -91,7 +106,7 @@ blueprint:
         boolean:
     create_chore:
       name: Also create a chore per bin
-      description: Needs the Chore Helper style chore_calendar integration
+      description: Needs the chore_calendar integration
       default: false
       selector:
         boolean:
@@ -109,104 +124,133 @@ mode: single
 triggers:
   - trigger: time
     at: !input run_time
+    id: start
+  - trigger: time
+    at: !input clear_time
+    id: clear
 
 actions:
-  - action: calendar.get_events
-    target:
-      entity_id: !input waste_calendar
-    data:
-      start_date_time: "{{ (today_at('00:00') + timedelta(days=1)).isoformat() }}"
-      duration:
-        days: 400
-    response_variable: cal
-
   - variables:
-      cal_entity: !input waste_calendar
+      auto_clear: !input auto_clear
       phones: !input phones
       bins: !input bins
-      message_suffix: !input message_suffix
-      critical_text: !input critical_text
-      tap_url: !input tap_url
-      show_summary: !input show_summary
-      create_chore: !input create_chore
-      chore_calendar: !input chore_calendar
-      events: "{{ cal[cal_entity].events }}"
-      tomorrow: "{{ (now() + timedelta(days=1)).strftime('%Y-%m-%d') }}"
-      services: >-
-        {%- set ns = namespace(s=[]) -%}
-        {%- for e in events if (e.start | string)[:10] == tomorrow -%}
-        {%- set ns.s = ns.s + [e.summary] -%}
-        {%- endfor -%}
-        {{ ns.s }}
 
-  - repeat:
-      for_each: "{{ bins }}"
-      sequence:
-        - condition: template
-          value_template: "{{ repeat.item.service in services }}"
-        - variables:
-            bin: "{{ repeat.item }}"
-            note: >-
-              {%- if show_summary -%}
-              {%- set ns = namespace(prev=none, count=0, gap=none) -%}
-              {%- for e in events if e.summary == bin.service and (e.start | string)[:10] >= tomorrow -%}
-              {%- if ns.gap is none -%}
-              {%- set d = (e.start | string)[:10] -%}
-              {%- if ns.prev is not none and (strptime(d, '%Y-%m-%d') - strptime(ns.prev, '%Y-%m-%d')).days > 14 -%}
-              {%- set ns.gap = d -%}
-              {%- else -%}
-              {%- set ns.count = ns.count + 1 -%}
-              {%- set ns.prev = d -%}
-              {%- endif -%}
-              {%- endif -%}
-              {%- endfor -%}
-              {%- if ns.gap is none -%}
-              {%- elif ns.count == 1 -%}
-              Last collection until {{ strptime(ns.gap, '%Y-%m-%d').strftime('%-d %B') }}.
-              {%- else -%}
-              {{ ns.count }} collections left before {{ strptime(ns.gap, '%Y-%m-%d').strftime('%-d %B') }}.
-              {%- endif -%}
-              {%- endif -%}
+  - condition: template
+    value_template: "{{ trigger.id == 'start' or auto_clear }}"
 
-        - if:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.id == 'clear' }}"
+        sequence:
+          - repeat:
+              for_each: "{{ bins }}"
+              sequence:
+                - variables:
+                    clear_key: "{{ repeat.item.key }}"
+                - repeat:
+                    for_each: "{{ phones }}"
+                    sequence:
+                      - action: "{{ repeat.item }}"
+                        data:
+                          message: clear_notification
+                          data:
+                            tag: "bin_{{ clear_key }}"
+    default:
+      - action: calendar.get_events
+        target:
+          entity_id: !input waste_calendar
+        data:
+          start_date_time: "{{ (today_at('00:00') + timedelta(days=1)).isoformat() }}"
+          duration:
+            days: 400
+        response_variable: cal
+
+      - variables:
+          cal_entity: !input waste_calendar
+          message_suffix: !input message_suffix
+          critical_text: !input critical_text
+          tap_url: !input tap_url
+          show_summary: !input show_summary
+          create_chore: !input create_chore
+          chore_calendar: !input chore_calendar
+          events: "{{ cal[cal_entity].events }}"
+          tomorrow: "{{ (now() + timedelta(days=1)).strftime('%Y-%m-%d') }}"
+          services: >-
+            {%- set ns = namespace(s=[]) -%}
+            {%- for e in events if (e.start | string)[:10] == tomorrow -%}
+            {%- set ns.s = ns.s + [e.summary] -%}
+            {%- endfor -%}
+            {{ ns.s }}
+
+      - repeat:
+          for_each: "{{ bins }}"
+          sequence:
             - condition: template
-              value_template: "{{ create_chore and chore_calendar != '' }}"
-          then:
-            - action: chore_calendar.get_items
-              data:
-                entity_id: "{{ chore_calendar }}"
-              response_variable: existing
+              value_template: "{{ repeat.item.service in services }}"
+            - variables:
+                bin: "{{ repeat.item }}"
+                note: >-
+                  {%- if show_summary -%}
+                  {%- set ns = namespace(prev=none, count=0, gap=none) -%}
+                  {%- for e in events if e.summary == bin.service and (e.start | string)[:10] >= tomorrow -%}
+                  {%- if ns.gap is none -%}
+                  {%- set d = (e.start | string)[:10] -%}
+                  {%- if ns.prev is not none and (strptime(d, '%Y-%m-%d') - strptime(ns.prev, '%Y-%m-%d')).days > 14 -%}
+                  {%- set ns.gap = d -%}
+                  {%- else -%}
+                  {%- set ns.count = ns.count + 1 -%}
+                  {%- set ns.prev = d -%}
+                  {%- endif -%}
+                  {%- endif -%}
+                  {%- endfor -%}
+                  {%- if ns.gap is none -%}
+                  {%- elif ns.count == 1 -%}
+                  Last collection until {{ strptime(ns.gap, '%Y-%m-%d').strftime('%-d %B') }}.
+                  {%- else -%}
+                  {{ ns.count }} collections left before {{ strptime(ns.gap, '%Y-%m-%d').strftime('%-d %B') }}.
+                  {%- endif -%}
+                  {%- endif -%}
+
             - if:
                 - condition: template
-                  value_template: >-
-                    {{ ('Put out ' ~ bin.key ~ ' bin') not in
-                       (existing['items'] | map(attribute='chore_name') | list) }}
+                  value_template: "{{ create_chore and chore_calendar != '' }}"
               then:
-                - action: chore_calendar.create_item
+                - action: chore_calendar.get_items
                   data:
                     entity_id: "{{ chore_calendar }}"
-                    chore_name: "Put out {{ bin.key }} bin"
-                    description: "{{ note }}"
-                    oneshot:
-                      due_datetime: "{{ today_at('16:00').isoformat() }}"
-                    pending_period:
-                      hours: 0
-                    grace_period:
-                      hours: 16
+                  response_variable: existing
+                - if:
+                    - condition: template
+                      value_template: >-
+                        {{ ('Put out ' ~ bin.key ~ ' bin') not in
+                           (existing['items'] | map(attribute='chore_name') | list) }}
+                  then:
+                    - action: chore_calendar.create_item
+                      data:
+                        entity_id: "{{ chore_calendar }}"
+                        chore_name: "Put out {{ bin.key }} bin"
+                        description: "{{ note }}"
+                        oneshot:
+                          due_datetime: "{{ today_at('16:00').isoformat() }}"
+                        pending_period:
+                          hours: 0
+                        grace_period:
+                          hours: 16
 
-        - repeat:
-            for_each: "{{ phones }}"
-            sequence:
-              - action: "{{ repeat.item }}"
-                data:
-                  title: "{{ bin.name }}"
-                  message: "{% if note %}{{ note }} {% endif %}{{ message_suffix }}"
-                  data:
-                    tag: "bin_{{ bin.key }}"
-                    live_update: true
-                    critical_text: "{{ critical_text }}"
-                    notification_icon: "{{ bin.icon }}"
-                    notification_icon_color: "{{ bin.text }}"
-                    background_color: "{{ bin.color }}"
-                    text_color: "{{ bin.text }}"
-                    url: "{{ tap_url }}"
+            - repeat:
+                for_each: "{{ phones }}"
+                sequence:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      title: "{{ bin.name }}"
+                      message: "{% if note %}{{ note }} {% endif %}{{ message_suffix }}"
+                      data:
+                        tag: "bin_{{ bin.key }}"
+                        live_update: true
+                        critical_text: "{{ critical_text }}"
+                        notification_icon: "{{ bin.icon }}"
+                        notification_icon_color: "{{ bin.text }}"
+                        background_color: "{{ bin.color }}"
+                        text_color: "{{ bin.text }}"
+                        url: "{{ tap_url }}"
