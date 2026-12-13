@@ -1,0 +1,178 @@
+blueprint:
+  name: Bin day finish and restore live activities
+  description: >
+    Companion to "Bin day live activities" for people who create a chore per
+    bin. Ticking a "Put out <key> bin" chore clears that bin's Live Activity on
+    the chosen phones. Un-ticking it puts the activity back. At the clear time
+    it clears anything left and deletes leftover chores.
+
+    Requires the same bin keys as the start blueprint and a chore_calendar
+    integration.
+  domain: automation
+  author: Mark
+  input:
+    chore_calendar:
+      name: Chore calendar
+      description: The calendar the start blueprint creates the bin chores in
+      selector:
+        entity:
+          filter:
+            - domain: calendar
+    phones:
+      name: Notify services
+      description: One per line, for example notify.mobile_app_my_phone
+      default: []
+      selector:
+        text:
+          multiple: true
+    clear_time:
+      name: Clear time
+      description: Clears any remaining activities and deletes leftover chores
+      default: "12:00:00"
+      selector:
+        time:
+    bins:
+      name: Bins
+      description: >
+        Same keys, names and colours as the start blueprint. Used to rebuild
+        the activity when a chore is un-ticked.
+      default:
+        - key: black
+          name: Black bin
+          color: "#464c5c"
+          text: "#FFFFFF"
+          icon: mdi:trash-can
+        - key: blue
+          name: Blue bin
+          color: "#21409a"
+          text: "#FFFFFF"
+          icon: mdi:recycle
+        - key: food
+          name: Food bin
+          color: "#95c11f"
+          text: "#1B1B1B"
+          icon: mdi:food-apple
+        - key: garden
+          name: Garden bin
+          color: "#7f5a41"
+          text: "#FFFFFF"
+          icon: mdi:leaf
+      selector:
+        object:
+    message_suffix:
+      name: Message text
+      description: Used when an activity is restored
+      default: Put it out.
+      selector:
+        text:
+    critical_text:
+      name: Live activity chip text
+      default: Tomorrow
+      selector:
+        text:
+    tap_url:
+      name: Tap action URL
+      default: /lovelace/0
+      selector:
+        text:
+
+mode: queued
+
+triggers:
+  - trigger: event
+    event_type: chore_calendar_status_changed
+    event_data:
+      entity_id: !input chore_calendar
+      to_status: completed
+    id: complete
+  - trigger: event
+    event_type: chore_calendar_status_changed
+    event_data:
+      entity_id: !input chore_calendar
+      source: uncomplete
+    id: restore
+  - trigger: time
+    at: !input clear_time
+    id: expire
+
+actions:
+  - variables:
+      chore_calendar: !input chore_calendar
+      phones: !input phones
+      bins: !input bins
+      message_suffix: !input message_suffix
+      critical_text: !input critical_text
+      tap_url: !input tap_url
+      chore_name: "{{ trigger.event.data.chore_name | default('') | string if trigger.id != 'expire' else '' }}"
+      is_bin_chore: "{{ trigger.id == 'expire' or chore_name.startswith('Put out ') }}"
+      key: "{{ chore_name | regex_replace('^Put out (.*) bin$', '\\\\1') }}"
+
+  - condition: template
+    value_template: "{{ is_bin_chore }}"
+
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ trigger.id == 'restore' }}"
+        sequence:
+          - condition: template
+            value_template: "{{ key in bins | map(attribute='key') | list }}"
+          - action: chore_calendar.get_items
+            data:
+              entity_id: "{{ chore_calendar }}"
+            response_variable: chores
+          - variables:
+              bin: "{{ bins | selectattr('key', 'eq', key) | first }}"
+              note: >-
+                {{ (chores['items'] | selectattr('chore_name', 'eq', chore_name)
+                   | map(attribute='description') | first) | default('', true) }}
+          - repeat:
+              for_each: "{{ phones }}"
+              sequence:
+                - action: "{{ repeat.item }}"
+                  data:
+                    title: "{{ bin.name }}"
+                    message: "{% if note %}{{ note }} {% endif %}{{ message_suffix }}"
+                    data:
+                      tag: "bin_{{ bin.key }}"
+                      live_update: true
+                      critical_text: "{{ critical_text }}"
+                      notification_icon: "{{ bin.icon }}"
+                      notification_icon_color: "{{ bin.text }}"
+                      background_color: "{{ bin.color }}"
+                      text_color: "{{ bin.text }}"
+                      url: "{{ tap_url }}"
+    default:
+      - variables:
+          keys: >-
+            {{ (bins | map(attribute='key') | list) if trigger.id == 'expire'
+               else [key] }}
+      - repeat:
+          for_each: "{{ keys }}"
+          sequence:
+            - variables:
+                clear_key: "{{ repeat.item }}"
+            - repeat:
+                for_each: "{{ phones }}"
+                sequence:
+                  - action: "{{ repeat.item }}"
+                    data:
+                      message: clear_notification
+                      data:
+                        tag: "bin_{{ clear_key }}"
+      - if:
+          - condition: template
+            value_template: "{{ trigger.id == 'expire' }}"
+        then:
+          - action: chore_calendar.get_items
+            data:
+              entity_id: "{{ chore_calendar }}"
+            response_variable: left
+          - repeat:
+              for_each: "{{ left['items'] }}"
+              sequence:
+                - action: chore_calendar.delete_item
+                  continue_on_error: true
+                  data:
+                    entity_id: "{{ chore_calendar }}"
+                    item: "{{ repeat.item.uid }}"
